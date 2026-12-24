@@ -18,19 +18,20 @@ func cmdClean(env *Env, args []string) int {
 	all := fs2.Bool("all", false, "match every record/line (ignore user/host/since)")
 	allUsers := fs2.Bool("all-users", false, "history: every passwd account")
 	doHistory := fs2.Bool("history", false, "(module) remove or truncate shell history files")
+	doKnownHosts := fs2.Bool("known-hosts", false, "(module) remove matching entries from ~/.ssh/known_hosts")
 	doLogins := fs2.Bool("logins", false, "(module) filter wtmp, btmp, utmp and lastlog")
 	doLogs := fs2.Bool("logs", false, "(module) remove matching lines from text logs")
 	doJournal := fs2.Bool("journal", false, "(module) wipe systemd journal files")
 	doTmp := fs2.Bool("tmp", false, "(module) remove matching files in /tmp /var/tmp /dev/shm")
 	doPaths := fs2.String("paths", "", "(module) comma separated files/dirs to wipe")
-	extraLogs := fs2.String("extra-log", "", "comma separated extra log files to include with --logs")
+	extraLogs := fs2.String("extra-log", "", "comma separated extra log files to include with --logs (globs allowed)")
 	match := fs2.String("match", "", "globs for --tmp (comma separated, matched on file name)")
 	older := fs2.String("tmp-older", "", "with --tmp: only files modified before now-minus-duration (e.g. 2h)")
 	recursive := fs2.Bool("recursive", false, "allow --paths to descend into directories")
 	mode := fs2.String("mode", "wipe", "history mode: wipe (shred+unlink) or truncate")
 	passes := fs2.Int("passes", 1, "overwrite passes for wiped files")
-	if err := fs2.Parse(args); err != nil {
-		return 2
+	if rc, done := parseCmd(fs2, args); done {
+		return rc
 	}
 	if *passes < 1 {
 		return env.fatalf("clean: --passes must be >= 1")
@@ -44,7 +45,7 @@ func cmdClean(env *Env, args []string) int {
 		return env.fatalf("clean: %v", err)
 	}
 	// default modules: history + logins + logs
-	anyModule := *doHistory || *doLogins || *doLogs || *doJournal || *doTmp || strings.TrimSpace(*doPaths) != ""
+	anyModule := *doHistory || *doLogins || *doLogs || *doJournal || *doTmp || strings.TrimSpace(*doPaths) != "" || *doKnownHosts
 	if !anyModule {
 		*doHistory, *doLogins, *doLogs = true, true, true
 	}
@@ -69,6 +70,7 @@ func cmdClean(env *Env, args []string) int {
 	}
 	env.step("selector  %s%s", sel.describe(), dryTag(env))
 	actions := 0
+	failed := 0
 
 	if *doHistory {
 		hu := targetUsers
@@ -84,6 +86,26 @@ func cmdClean(env *Env, args []string) int {
 			env.step("history   (no history files for %d user(s))", len(hu))
 		}
 		actions += res.Removed
+		failed += res.Failed
+	}
+
+	if *doKnownHosts {
+		ku := targetUsers
+		if *allUsers {
+			all, aerr := env.users()
+			if aerr != nil {
+				return env.fatalf("clean: %v", aerr)
+			}
+			ku = all
+		}
+		kres := cleanKnownHosts(env, ku, sel)
+		if kres.Files == 0 {
+			env.step("known_hosts (no known_hosts for %d user(s))", len(ku))
+		} else if kres.Matched == 0 {
+			env.step("known_hosts %d file(s), %d entries, none match", kres.Files, kres.Entries)
+		}
+		actions += kres.Matched
+		failed += kres.Failed
 	}
 
 	if *doLogins {
@@ -91,6 +113,7 @@ func cmdClean(env *Env, args []string) int {
 			st, ferr := filterUtmpFile(env, p, sel)
 			if ferr != nil {
 				env.step("logins    %-24s ERROR %v", p, ferr)
+				failed++
 				continue
 			}
 			if !st.Exists {
@@ -115,6 +138,7 @@ func cmdClean(env *Env, args []string) int {
 			entries, lerr := readLastlog(env)
 			if lerr != nil {
 				env.step("lastlog   ERROR %v", lerr)
+				failed++
 			} else {
 				m := 0
 				for _, e := range entries {
@@ -130,6 +154,7 @@ func cmdClean(env *Env, args []string) int {
 					} else {
 						if _, cerr := cleanLastlog(env, sel); cerr != nil {
 							env.step("logins    %-24s ERROR %v", "/var/log/lastlog", cerr)
+							failed++
 						} else {
 							env.step("logins    %-24s cleared %d of %d entries", "/var/log/lastlog", m, len(entries))
 						}
@@ -144,11 +169,12 @@ func cmdClean(env *Env, args []string) int {
 
 	if *doLogs {
 		list := append([]string{}, defaultLogPaths...)
-		list = append(list, splitList(*extraLogs)...)
+		list = append(list, expandLogSpecs(env, splitList(*extraLogs))...)
 		for _, p := range list {
 			st, ferr := filterTextLog(env, p, sel)
 			if ferr != nil {
 				env.step("logs      %-28s ERROR %v", p, ferr)
+				failed++
 				continue
 			}
 			if !st.Exists {
@@ -174,6 +200,7 @@ func cmdClean(env *Env, args []string) int {
 		files, bytes, jerr := wipeJournal(env, env.DryRun)
 		if jerr != nil {
 			env.step("journal   ERROR %v", jerr)
+			failed++
 		} else if files == 0 {
 			env.step("journal   (no journal files found)")
 		} else if env.DryRun {
@@ -189,28 +216,31 @@ func cmdClean(env *Env, args []string) int {
 		pats := splitList(*match)
 		var cutoff time.Time
 		if *older != "" {
-			t, terr := parseTimeSpec("-"+strings.TrimPrefix(*older, "-"), now)
+			d, terr := parseDurLoose(strings.TrimPrefix(*older, "-"))
 			if terr != nil {
 				return env.fatalf("clean: --tmp-older: %v", terr)
 			}
-			cutoff = t
+			cutoff = now.Add(-d)
 		}
 		if len(pats) == 0 && cutoff.IsZero() {
 			return env.fatalf("clean: --tmp needs --match and/or --tmp-older")
 		}
-		n, bytes := cleanTmp(env, pats, cutoff)
+		n, bytes, tfailed := cleanTmp(env, pats, cutoff, *passes)
 		if env.DryRun {
 			env.step("tmp       would remove %d file(s) (%s)", n, humanSize(bytes))
 		} else {
 			env.step("tmp       removed %d file(s) (%s)", n, humanSize(bytes))
 		}
 		actions += n
+		failed += tfailed
 	}
 
 	if *doPaths != "" {
-		n, bytes, perr := cleanPaths(env, splitList(*doPaths), *recursive, *passes)
+		n, bytes, pfail, perr := cleanPaths(env, splitList(*doPaths), *recursive, *passes)
+		failed += pfail
 		if perr != nil {
 			env.step("paths     ERROR %v", perr)
+			failed++
 		} else if env.DryRun {
 			env.step("paths     would wipe %d path(s) (%s)", n, humanSize(bytes))
 		} else {
@@ -224,7 +254,41 @@ func cmdClean(env *Env, args []string) int {
 	} else {
 		env.step("done: %d action(s)", actions)
 	}
+	if failed > 0 {
+		env.step("failed: %d error(s) - rerun with -v for detail", failed)
+		return 1
+	}
 	return 0
+}
+
+// expandLogSpecs resolves --extra-log entries, expanding shell globs against
+// the (possibly --root remapped) filesystem and returning the logical paths
+// the log scanner expects.
+func expandLogSpecs(env *Env, specs []string) []string {
+	var out []string
+	for _, spec := range specs {
+		spec = strings.TrimSpace(spec)
+		if spec == "" {
+			continue
+		}
+		if !strings.ContainsAny(spec, "*?[") {
+			out = append(out, spec)
+			continue
+		}
+		matches, _ := filepath.Glob(env.Path(spec))
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err != nil || fi.IsDir() {
+				continue
+			}
+			if env.Root != "" {
+				if rel, err := filepath.Rel(env.Root, m); err == nil {
+					m = "/" + filepath.ToSlash(rel)
+				}
+			}
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 func dryTag(env *Env) string {
@@ -235,9 +299,10 @@ func dryTag(env *Env) string {
 }
 
 // cleanTmp removes matching regular files and symlinks under the temp dirs.
-func cleanTmp(env *Env, pats []string, cutoff time.Time) (int, int64) {
+func cleanTmp(env *Env, pats []string, cutoff time.Time, passes int) (int, int64, int) {
 	roots := []string{"/tmp", "/var/tmp", "/dev/shm"}
 	n := 0
+	failed := 0
 	var bytes int64
 	for _, dir := range roots {
 		base := env.Path(dir)
@@ -277,8 +342,9 @@ func cleanTmp(env *Env, pats []string, cutoff time.Time) (int, int64) {
 				bytes += sz
 				return nil
 			}
-			if _, rerr := secureRemove(p, 1); rerr != nil {
-				env.vlog("tmp %s: %v", p, rerr)
+			if _, rerr := secureRemove(p, passes); rerr != nil {
+				env.step("tmp       %-40s ERROR %v", p, rerr)
+				failed++
 				return nil
 			}
 			env.vlog("tmp removed %s", p)
@@ -287,13 +353,14 @@ func cleanTmp(env *Env, pats []string, cutoff time.Time) (int, int64) {
 			return nil
 		})
 	}
-	return n, bytes
+	return n, bytes, failed
 }
 
 // cleanPaths wipes explicit files (and directories when recursive).
-func cleanPaths(env *Env, paths []string, recursive bool, passes int) (int, int64, error) {
+func cleanPaths(env *Env, paths []string, recursive bool, passes int) (int, int64, int, error) {
 	var files []string
 	var dirs []string
+	failed := 0
 	for _, raw := range paths {
 		rp := env.Path(raw)
 		fi, err := os.Lstat(rp)
@@ -302,11 +369,11 @@ func cleanPaths(env *Env, paths []string, recursive bool, passes int) (int, int6
 				env.vlog("paths skip %s: not found", raw)
 				continue
 			}
-			return 0, 0, err
+			return 0, 0, failed, err
 		}
 		if fi.IsDir() {
 			if !recursive {
-				return 0, 0, fmt.Errorf("%s is a directory (use --recursive)", raw)
+				return 0, 0, failed, fmt.Errorf("%s is a directory (use --recursive)", raw)
 			}
 			_ = filepath.WalkDir(rp, func(p string, d fs.DirEntry, werr error) error {
 				if werr != nil || p == rp {
@@ -340,6 +407,7 @@ func cleanPaths(env *Env, paths []string, recursive bool, passes int) (int, int6
 		got, err := secureRemove(f, passes)
 		if err != nil {
 			env.step("paths     %-44s ERROR %v", f, err)
+			failed++
 			continue
 		}
 		env.vlog("paths wiped %s (%s)", f, humanSize(got))
@@ -354,5 +422,5 @@ func cleanPaths(env *Env, paths []string, recursive bool, passes int) (int, int6
 		}
 		_ = os.Remove(d) // only removes if empty
 	}
-	return n, bytes, nil
+	return n, bytes, failed, nil
 }

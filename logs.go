@@ -140,6 +140,7 @@ func filterTextLog(env *Env, absPath string, sel *Selector) (logStats, error) {
 		}
 	}
 	repl.Close()
+	_ = dst.Sync()
 	if err := dst.Close(); err != nil {
 		return st, err
 	}

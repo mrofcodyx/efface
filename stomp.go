@@ -1,11 +1,14 @@
 package main
 
 import (
+	crand "crypto/rand"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,8 +23,9 @@ func cmdStomp(env *Env, args []string) int {
 	follow := fs.Bool("follow", false, "follow symlinks and touch the target")
 	atOnly := fs.Bool("atime-only", false, "only change atime")
 	mtOnly := fs.Bool("mtime-only", false, "only change mtime")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	jitterFlag := fs.String("jitter", "", "add a random +/- offset per file, e.g. 30m (max 7d)")
+	if rc, done := parseCmd(fs, args); done {
+		return rc
 	}
 	paths := fs.Args()
 	if len(paths) == 0 {
@@ -33,6 +37,17 @@ func cmdStomp(env *Env, args []string) int {
 	}
 	if *atOnly && *mtOnly {
 		return env.fatalf("stomp: --atime-only and --mtime-only are exclusive")
+	}
+	var jitter time.Duration
+	if *jitterFlag != "" {
+		d, jerr := parseDurLoose(*jitterFlag)
+		if jerr != nil {
+			return env.fatalf("stomp: --jitter: %v", jerr)
+		}
+		if d > 7*24*time.Hour {
+			return env.fatalf("stomp: --jitter must be at most 7d")
+		}
+		jitter = d
 	}
 	now := time.Now()
 	var wantAt, wantMt time.Time
@@ -76,8 +91,15 @@ func cmdStomp(env *Env, args []string) int {
 				list = append(list, p)
 				return nil
 			})
-			// children first, then the directory itself
-			sort.Slice(list, func(i, j int) bool { return len(list[i]) > len(list[j]) })
+			// children first, then the directory itself: deepest paths first
+			sort.Slice(list, func(i, j int) bool {
+				di := strings.Count(list[i], string(filepath.Separator))
+				dj := strings.Count(list[j], string(filepath.Separator))
+				if di != dj {
+					return di > dj
+				}
+				return len(list[i]) > len(list[j])
+			})
 		} else {
 			list = []string{rp}
 		}
@@ -86,17 +108,28 @@ func cmdStomp(env *Env, args []string) int {
 			if rel, rerr := filepath.Rel(env.RootOrDot(), p); rerr == nil && env.Root != "" {
 				disp = "/" + filepath.ToSlash(rel)
 			}
+			at, mt := wantAt, wantMt
+			if jitter > 0 {
+				off := randOffset(jitter)
+				at, mt = wantAt.Add(off), wantMt.Add(off)
+				if at.After(now) {
+					at = now
+				}
+				if mt.After(now) {
+					mt = now
+				}
+			}
 			if env.DryRun {
-				env.step("stomp     %-46s would set mtime=%s atime=%s", disp, fmtNano(wantMt), fmtNano(wantAt))
+				env.step("stomp     %-46s would set mtime=%s atime=%s", disp, fmtNano(mt), fmtNano(at))
 				done++
 				continue
 			}
-			if err := setFileTimes(p, wantAt, wantMt, *atOnly, *mtOnly, *follow); err != nil {
+			if err := setFileTimes(p, at, mt, *atOnly, *mtOnly, *follow); err != nil {
 				env.step("stomp     %-46s ERROR %v", disp, err)
 				continue
 			}
 			done++
-			env.step("stomp     %-46s mtime=%s atime=%s", disp, fmtNano(wantMt), fmtNano(wantAt))
+			env.step("stomp     %-46s mtime=%s atime=%s", disp, fmtNano(mt), fmtNano(at))
 		}
 	}
 	if env.DryRun {
@@ -107,6 +140,18 @@ func cmdStomp(env *Env, args []string) int {
 
 func fmtNano(t time.Time) string {
 	return t.Format("2006-01-02 15:04:05.000000000")
+}
+
+// randOffset returns a random duration in [-j, +j].
+func randOffset(j time.Duration) time.Duration {
+	if j <= 0 {
+		return 0
+	}
+	n, err := crand.Int(crand.Reader, big.NewInt(int64(2*j)+1))
+	if err != nil {
+		return 0
+	}
+	return time.Duration(n.Int64() - int64(j))
 }
 
 // RootOrDot returns the root prefix or "." for relative calculations.

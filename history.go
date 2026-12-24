@@ -25,6 +25,7 @@ type historyResult struct {
 	User    string
 	Files   int
 	Removed int
+	Failed  int
 	Bytes   int64
 }
 
@@ -56,6 +57,7 @@ func cleanHistory(env *Env, users []User, mode string, passes int) (historyResul
 			if mode == "truncate" {
 				if err := os.Truncate(p, 0); err != nil {
 					env.step("history   %-40s ERROR %v", p, err)
+					res.Failed++
 					continue
 				}
 				res.Removed++
@@ -66,6 +68,7 @@ func cleanHistory(env *Env, users []User, mode string, passes int) (historyResul
 			n, err := secureRemove(p, passes)
 			if err != nil {
 				env.step("history   %-40s ERROR %v", p, err)
+				res.Failed++
 				continue
 			}
 			res.Removed++

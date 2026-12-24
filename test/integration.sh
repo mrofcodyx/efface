@@ -51,6 +51,7 @@ contains "survey lists wtmp with matches" /tmp/efface_survey.txt "/var/log/wtmp"
 contains "survey shows 2 matches on wtmp" /tmp/efface_survey.txt "2 match"
 contains "survey lists auth.log" /tmp/efface_survey.txt "/var/log/auth.log"
 contains "survey lists root history" /tmp/efface_survey.txt "/root/.bash_history"
+contains "survey counts known_hosts entries and matches one" /tmp/efface_survey.txt "3 entries  1 match"
 "$BIN" --root "$ROOT" survey --user root --host '10.10.*' --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["users"][0]["name"]=="root"; assert len(d["login_records"])>=3'
 check "survey --json parses" "$?" "0"
 
@@ -76,7 +77,7 @@ check "auth.log kept bob/other lines (3)" "$(wc -l < "$ROOT/var/log/auth.log")" 
 not_contains "audit.log root entry removed" "$ROOT/var/log/audit/audit.log" 'root'
 contains "audit.log bob entry kept" "$ROOT/var/log/audit/audit.log" 'bob'
 check "auth.log mode preserved" "$(stat -c %a "$ROOT/var/log/auth.log")" "640"
-check "root history wiped" "$([ -e "$ROOT/root/.bash_history" ] && echo gone || echo gone)" "gone"
+check "root history wiped" "$([ -e "$ROOT/root/.bash_history" ] && echo present || echo gone)" "gone"
 check "root python_history wiped" "$([ -e "$ROOT/root/.python_history" ] && echo present || echo gone)" "gone"
 contains "bob history untouched" "$ROOT/home/bob/.bash_history" "ls -la"
 python3 - "$ROOT/var/log/lastlog" <<'PY'
@@ -87,6 +88,19 @@ bob_t = struct.unpack_from('<I', d, 292*1000)[0]
 sys.exit(0 if root_t == 0 and bob_t != 0 else 1)
 PY
 check "lastlog root zeroed, bob kept" "$?" "0"
+
+### known-hosts module
+"$BIN" --root "$ROOT" -n clean --user root --host '10.10.*' --known-hosts > /tmp/efface_kh_dry.txt
+contains "known-hosts dry-run plans 1 of 3 entries" /tmp/efface_kh_dry.txt "would remove 1 of 3 entries"
+"$BIN" --root "$ROOT" clean --user root --host '10.10.*' --known-hosts > /tmp/efface_kh.txt
+check "known_hosts 10.10.1.5 entry gone" "$(grep -c '10.10.1.5' "$ROOT/root/.ssh/known_hosts")" "0"
+contains "known_hosts other.example kept" "$ROOT/root/.ssh/known_hosts" "other.example"
+contains "known_hosts comment kept" "$ROOT/root/.ssh/known_hosts" "# operator notes"
+contains "known_hosts hashed entry kept for another host" "$ROOT/root/.ssh/known_hosts" "|1|"
+check "known_hosts mode preserved" "$(stat -c %a "$ROOT/root/.ssh/known_hosts")" "644"
+"$BIN" --root "$ROOT" clean --user root --host 'hashed.example' --known-hosts > /dev/null
+check "hashed known_hosts entry removed by exact host" "$(grep -c '|1|' "$ROOT/root/.ssh/known_hosts")" "0"
+check "known_hosts one entry left" "$(grep -vc '^#' "$ROOT/root/.ssh/known_hosts")" "1"
 
 ### second run is a no-op
 "$BIN" --root "$ROOT" clean --user root --host '10.10.*' --history --logins --logs > /tmp/efface_clean2.txt
@@ -101,6 +115,14 @@ check "truncate keeps empty file" "$(stat -c %s "$ROOT/home/bob/.bash_history")"
 check "auth.log emptied with --all" "$(wc -l < "$ROOT/var/log/auth.log")" "0"
 check "audit.log emptied with --all" "$(wc -l < "$ROOT/var/log/audit/audit.log")" "0"
 
+### extra-log glob
+"$BIN" --root "$ROOT" clean --user root --host '10.10.*' --logs --extra-log '/var/log/extra_*.log' > /tmp/efface_extralog.txt
+contains "extra-log glob expanded" /tmp/efface_extralog.txt "/var/log/extra_svc.log"
+check "extra log root line removed" "$(grep -c '10.10.1.5' "$ROOT/var/log/extra_svc.log")" "0"
+contains "extra log bob line kept" "$ROOT/var/log/extra_svc.log" "bob"
+contains "extra log healthcheck kept" "$ROOT/var/log/extra_svc.log" "healthcheck"
+check "extra log mode preserved" "$(stat -c %a "$ROOT/var/log/extra_svc.log")" "600"
+
 ### tmp module
 "$BIN" --root "$ROOT" clean --tmp --match 'koth_*,payload_*' > /dev/null
 check "tmp koth_dump removed" "$([ -e "$ROOT/tmp/koth_dump.bin" ] && echo present || echo gone)" "gone"
@@ -109,10 +131,14 @@ check "tmp keepme preserved" "$([ -e "$ROOT/tmp/keepme.txt" ] && echo present ||
 "$BIN" --root "$ROOT" clean --tmp --tmp-older 1h > /tmp/efface_tmpold.txt
 check "old temp removed by age" "$([ -e "$ROOT/tmp/fresh_old.dat" ] && echo present || echo gone)" "gone"
 check "fresh file kept by age" "$([ -e "$ROOT/tmp/keepme.txt" ] && echo present || echo gone)" "present"
+echo pass > "$ROOT/tmp/pass_test.bin"
+"$BIN" --root "$ROOT" clean --tmp --match 'pass_test.bin' --passes 3 > /dev/null
+check "--tmp honours --passes" "$([ -e "$ROOT/tmp/pass_test.bin" ] && echo present || echo gone)" "gone"
 
 ### paths module
-"$BIN" --root "$ROOT" clean --paths /tmp/wipe_me > /tmp/efface_patherr.txt 2>&1
+"$BIN" --root "$ROOT" clean --paths /tmp/wipe_me > /tmp/efface_patherr.txt 2>&1; RC=$?
 contains "paths dir needs --recursive" /tmp/efface_patherr.txt "use --recursive"
+check "paths error exits 1" "$RC" "1"
 "$BIN" --root "$ROOT" clean --paths /tmp/wipe_me --recursive > /dev/null
 check "paths dir removed recursively" "$([ -e "$ROOT/tmp/wipe_me" ] && echo present || echo gone)" "gone"
 
@@ -154,10 +180,17 @@ AT_AFTER="$(stat -c %.9X "$ROOT/tmp/stomp_a.txt")"
 AGE=$((NOW - AFTER_MT))
 if [ "$AGE" -ge 7100 ] && [ "$AGE" -le 7300 ]; then ok "stomp --mtime-only sets mtime ~2h ago"; else bad "stomp --mtime-only age=$AGE"; fi
 if [ "$AT_BEFORE" = "$AT_AFTER" ]; then ok "stomp --mtime-only leaves atime alone"; else bad "stomp --mtime-only touched atime"; fi
+echo j > "$ROOT/tmp/stomp_jit.txt"
+"$BIN" --root "$ROOT" stomp --at '2021-06-07 08:09:10' --jitter 30s /tmp/stomp_jit.txt > /dev/null
+RBASE=$(date -d '2021-06-07 08:09:10' +%s)
+JIT=$(stat -c %Y "$ROOT/tmp/stomp_jit.txt")
+JDIFF=$((JIT - RBASE))
+if [ "$JDIFF" -ge -31 ] && [ "$JDIFF" -le 31 ]; then ok "stomp --jitter stays within +/-30s"; else bad "stomp --jitter diff=$JDIFF"; fi
 
 ### verbose + unknown flag + help exit codes
 "$BIN" --root "$ROOT" survey --user root --host '10.10.*' -v >/dev/null; check "verbose survey exits 0" "$?" "0"
 "$BIN" nonsense >/dev/null 2>&1; check "unknown command exits nonzero" "$([ $? -ne 0 ] && echo y)" "y"
+"$BIN" clean -h >/dev/null 2>&1; check "clean -h exits 0" "$?" "0"
 "$BIN" --version | grep -q '^efface '; check "--version prints" "$?" "0"
 
 echo

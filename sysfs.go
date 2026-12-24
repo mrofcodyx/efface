@@ -125,7 +125,29 @@ func splitList(s string) []string {
 	return out
 }
 
-var bsdTS = regexp.MustCompile(`^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})`)
+var (
+	bsdTS   = regexp.MustCompile(`^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})`)
+	isoTS   = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)`)
+	auditTS = regexp.MustCompile(`audit\((\d{9,})(?:\.\d+)?:\d+\)`)
+)
+
+// parseDurLoose accepts the durations used by the CLI: Go syntax (30m, 2h,
+// 1h30m) plus a day suffix (-7d without the sign).
+func parseDurLoose(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if strings.HasSuffix(s, "d") {
+		if n, err := strconv.Atoi(s[:len(s)-1]); err == nil && n >= 0 {
+			return time.Duration(n) * 24 * time.Hour, nil
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil && d >= 0 {
+		return d, nil
+	}
+	return 0, fmt.Errorf("bad duration %q (use 30m, 2h, 7d)", s)
+}
 
 // parseTimeSpec accepts relative (-90m, -2h, -7d), "now", ISO/RFC3339 or
 // plain "YYYY-MM-DD[ HH:MM[:SS]]" in local time.
@@ -138,13 +160,8 @@ func parseTimeSpec(s string, now time.Time) (time.Time, error) {
 		return now, nil
 	}
 	if strings.HasPrefix(s, "-") && len(s) > 1 {
-		if d, err := time.ParseDuration(s[1:]); err == nil {
+		if d, err := parseDurLoose(s[1:]); err == nil {
 			return now.Add(-d), nil
-		}
-		if strings.HasSuffix(s, "d") {
-			if n, err := strconv.Atoi(s[1 : len(s)-1]); err == nil {
-				return now.Add(-time.Duration(n) * 24 * time.Hour), nil
-			}
 		}
 	}
 	for _, layout := range []string{time.RFC3339, "2006-01-02 15:04:05", "2006-01-02T15:04:05", "2006-01-02 15:04", "2006-01-02"} {
@@ -155,7 +172,9 @@ func parseTimeSpec(s string, now time.Time) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("bad time %q (use -30m, -2h, -7d, now, or YYYY-MM-DD HH:MM:SS)", s)
 }
 
-// parseLineTime extracts a syslog-style timestamp from the start of a line.
+// parseLineTime extracts the timestamp of a log line: BSD syslog at the start
+// (year inferred, rollover handled), an ISO/RFC3339 prefix (the zone offset is
+// honoured when present) or an auditd record's epoch, "audit(1700000001.000:100)".
 func parseLineTime(line string, now time.Time) (time.Time, bool) {
 	if m := bsdTS.FindStringSubmatch(line); m != nil {
 		mon, err := time.Parse("Jan", m[1])
@@ -172,10 +191,29 @@ func parseLineTime(line string, now time.Time) (time.Time, bool) {
 		}
 		return t, true
 	}
-	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02 15:04:05"} {
-		if len(line) >= len(layout) {
-			if t, err := time.ParseInLocation(layout, line[:len(layout)], now.Location()); err == nil {
+	if m := isoTS.FindStringSubmatch(line); m != nil {
+		s := m[1]
+		if len(s) > 19 {
+			// a zone designator follows the seconds (Z or +hh:mm)
+			if t, err := time.Parse(time.RFC3339Nano, strings.Replace(s, " ", "T", 1)); err == nil {
 				return t, true
+			}
+		}
+		s = strings.Replace(s, " ", "T", 1)
+		for _, layout := range []string{"2006-01-02T15:04:05.999999999", "2006-01-02T15:04:05"} {
+			if t, err := time.ParseInLocation(layout, s, now.Location()); err == nil {
+				return t, true
+			}
+		}
+	}
+	head := line
+	if len(head) > 200 {
+		head = head[:200]
+	}
+	if i := strings.Index(head, "audit("); i >= 0 {
+		if m := auditTS.FindStringSubmatch(head[i:]); m != nil {
+			if sec, err := strconv.ParseInt(m[1], 10, 64); err == nil {
+				return time.Unix(sec, 0), true
 			}
 		}
 	}
@@ -215,8 +253,10 @@ func containsIdent(line, tok string) bool {
 	return false
 }
 
-// globToRegexp turns a simple * ? glob into an unanchored regexp.
-func globToRegexp(p string) *regexp.Regexp {
+// globToRegexp turns a simple * ? glob into a regexp. full=true anchors the
+// pattern to the whole string and folds case (host field matching);
+// full=false leaves it unanchored for free-text log lines.
+func globToRegexp(p string, full bool) *regexp.Regexp {
 	var b strings.Builder
 	for _, r := range p {
 		switch r {
@@ -228,7 +268,11 @@ func globToRegexp(p string) *regexp.Regexp {
 			b.WriteString(regexp.QuoteMeta(string(r)))
 		}
 	}
-	return regexp.MustCompile(b.String())
+	expr := b.String()
+	if full {
+		expr = "(?i)^(?:" + expr + ")$"
+	}
+	return regexp.MustCompile(expr)
 }
 
 func humanSize(n int64) string {

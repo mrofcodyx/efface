@@ -133,6 +133,7 @@ func filterUtmpFile(env *Env, absPath string, sel *Selector) (utmpStats, error) 
 		f.Close()
 		return st, err
 	}
+	_ = f.Sync()
 	if err := f.Close(); err != nil {
 		return st, err
 	}

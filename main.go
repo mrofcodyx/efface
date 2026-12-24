@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,7 +12,7 @@ import (
 	"strings"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 var usageText = `efface ` + version + ` — Linux OPSEC and anti-forensics kit
 
@@ -99,6 +100,9 @@ func run(args []string) int {
 	gfs.SetOutput(env.Err)
 	bindCommon(gfs, env)
 	if err := gfs.Parse(prefix); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		return 2
 	}
 
@@ -133,7 +137,34 @@ func newFlagSet(env *Env, name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(env.Err)
 	bindCommon(fs, env)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: efface %s [flags]%s\n\nflags:\n", name, usageArgs(name))
+		fs.PrintDefaults()
+	}
 	return fs
+}
+
+// usageArgs adds the positional part of a command's usage line.
+func usageArgs(name string) string {
+	switch name {
+	case "stomp":
+		return " PATH..."
+	case "survey", "clean", "quiet":
+		return ""
+	}
+	return ""
+}
+
+// parseCmd parses a command's flags. When done is true the command must return
+// rc right away: 0 for -h/--help, 2 for a bad flag.
+func parseCmd(fs *flag.FlagSet, args []string) (rc int, done bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, true
+		}
+		return 2, true
+	}
+	return 0, false
 }
 
 // fatalf prints and returns the exit code for argument errors.

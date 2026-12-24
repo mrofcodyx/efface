@@ -28,8 +28,8 @@ func cmdQuiet(env *Env, args []string) int {
 	install := fs.Bool("install", false, "write a profile.d drop-in for all future logins")
 	remove := fs.Bool("remove", false, "remove the profile.d drop-in")
 	dropPath := fs.String("path", "/etc/profile.d/00-shell-quiet.sh", "drop-in path used with --install/--remove")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if rc, done := parseCmd(fs, args); done {
+		return rc
 	}
 	if *install && *remove {
 		return env.fatalf("quiet: --install and --remove are exclusive")

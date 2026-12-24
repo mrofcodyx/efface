@@ -16,14 +16,16 @@ type Selector struct {
 	Since     time.Time
 	Now       time.Time
 	exactHost []string
-	globHost  []*regexp.Regexp
+	globHost  []*regexp.Regexp // unanchored, for free-text log lines
+	globFull  []*regexp.Regexp // anchored and case-folded, for host fields
 }
 
 func newSelector(users, hosts []string, since time.Time, now time.Time) *Selector {
 	s := &Selector{Users: users, Hosts: hosts, Since: since, Now: now}
 	for _, h := range hosts {
 		if strings.ContainsAny(h, "*?") {
-			s.globHost = append(s.globHost, globToRegexp(h))
+			s.globHost = append(s.globHost, globToRegexp(h, false))
+			s.globFull = append(s.globFull, globToRegexp(h, true))
 		} else {
 			s.exactHost = append(s.exactHost, h)
 		}
@@ -48,6 +50,10 @@ func (s *Selector) matchUserValue(v string) bool {
 	return false
 }
 
+// matchHostValue matches a whole host field value (a record field or a
+// known_hosts entry): exact values compare case-insensitively and globs must
+// cover the entire value, so 10.10.* never matches x10.10.1.5 and
+// *.corp.example never matches evil.corp.example.net.
 func (s *Selector) matchHostValue(v string) bool {
 	if len(s.Hosts) == 0 {
 		return true
@@ -58,7 +64,7 @@ func (s *Selector) matchHostValue(v string) bool {
 			return true
 		}
 	}
-	for _, re := range s.globHost {
+	for _, re := range s.globFull {
 		if re.MatchString(v) {
 			return true
 		}

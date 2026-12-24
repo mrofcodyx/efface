@@ -62,8 +62,8 @@ func cmdSurvey(env *Env, args []string) int {
 	hostFlag := fl.String("host", "", "comma separated hosts/IPs, globs allowed")
 	sinceFlag := fl.String("since", "", "only count records/log lines newer than this (-30m, -2h, 2026-12-19 10:00)")
 	allUsers := fl.Bool("all-users", false, "scan histories and known_hosts of every passwd account")
-	if err := fl.Parse(args); err != nil {
-		return 2
+	if rc, done := parseCmd(fl, args); done {
+		return rc
 	}
 	now := time.Now()
 	since, err := parseTimeSpec(*sinceFlag, now)
@@ -151,26 +151,12 @@ func cmdSurvey(env *Env, args []string) int {
 			sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 			for sc.Scan() {
 				line := sc.Text()
-				if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "#") {
+				field, ok := knownHostsField(line)
+				if !ok {
 					continue
 				}
 				st.Entries++
-				// known_hosts lines start with "host[,host2] keytype key"
-				hostPart := line
-				if i := strings.IndexAny(line, " \t"); i >= 0 {
-					hostPart = line[:i]
-				}
-				matched := true
-				if len(sel.Hosts) > 0 {
-					matched = false
-					for _, h := range strings.Split(hostPart, ",") {
-						if sel.matchHostValue(h) {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
+				if knownHostsFieldMatches(sel, field) {
 					st.Matched++
 				}
 			}
@@ -344,9 +330,6 @@ func countLines(p string) int {
 }
 
 func joinDisplay(env *Env, home, rel string) string {
-	if env.Root == "" {
-		return filepath.Join(home, rel)
-	}
 	return filepath.Join(home, rel)
 }
 

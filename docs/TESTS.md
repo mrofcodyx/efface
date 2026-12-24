@@ -1,23 +1,28 @@
 # Test record
 
-Run on a Debian 13 (trixie) host, kernel 6.12.121+deb13-amd64, glibc 2.41,
-Go 1.23.4 linux/amd64.
+Run on a Debian 13 (trixie) host, kernel 6.12.121+deb13-amd64, glibc 2.41, Go go1.23.4 linux/amd64.
 
-    go version     go1.23.4 linux/amd64
-    uname -r       6.12.121+deb13-amd64
-    glibc          2.41
+    go version    go version go1.23.4 linux/amd64
+    uname -r      6.12.121+deb13-amd64
+    glibc         2.41
 
 * * *
 
 ## 1. Static analysis
 
-    gofmt -l .          (empty)
+    gofmt -l .          (0 files)
     go vet ./...        (clean)
 
 ## 2. Unit tests
 
     $ go test -v ./...
 
+    === RUN   TestKnownHostsField
+    --- PASS: TestKnownHostsField (0.00s)
+    === RUN   TestKnownHostsHashedMatch
+    --- PASS: TestKnownHostsHashedMatch (0.00s)
+    === RUN   TestCleanKnownHosts
+    --- PASS: TestCleanKnownHosts (0.00s)
     === RUN   TestParseUtmpRec
     --- PASS: TestParseUtmpRec (0.00s)
     === RUN   TestFilterUtmpFile
@@ -32,14 +37,16 @@ Go 1.23.4 linux/amd64.
     --- PASS: TestParseLineTime (0.00s)
     === RUN   TestSelectorConjunctive
     --- PASS: TestSelectorConjunctive (0.00s)
+    === RUN   TestParseDurLoose
+    --- PASS: TestParseDurLoose (0.00s)
+    === RUN   TestParseLineTimeZonesAndAudit
+    --- PASS: TestParseLineTimeZonesAndAudit (0.00s)
+    === RUN   TestSelectorGlobAnchored
+    --- PASS: TestSelectorGlobAnchored (0.00s)
     PASS
-    ok  	github.com/mrofcodyx/efface	0.006s
+    ok  	github.com/mrofcodyx/efface	0.005s
 
 ## 3. End-to-end on a synthetic filesystem tree
-
-`test/integration.sh` generates the fixture with `test/gen.py`, builds the
-binary, and drives it with `--root` — the real host files are never touched by
-this script.
 
     $ bash test/integration.sh
 
@@ -47,14 +54,15 @@ this script.
     ok   - survey shows 2 matches on wtmp
     ok   - survey lists auth.log
     ok   - survey lists root history
+    ok   - survey counts known_hosts entries and matches one
     ok   - survey --json parses
     ok   - dry-run leaves tree untouched
     ok   - dry-run reports wtmp plan
     ok   - dry-run reports auth.log plan
     ok   - dry-run reports lastlog plan
         | selector  user=root host=10.10.*
-        | history   /tmp/efface-it.yXA4fj/root/.bash_history wiped (31 B)
-        | history   /tmp/efface-it.yXA4fj/root/.python_history wiped (10 B)
+        | history   /tmp/efface-it.wZhjmD/root/.bash_history wiped (31 B)
+        | history   /tmp/efface-it.wZhjmD/root/.python_history wiped (10 B)
         | logins    /var/log/wtmp            removed 2 of 5 records (3 kept)
         | logins    /var/log/btmp            removed 1 of 3 records (2 kept)
         | logins    /run/utmp                removed 1 of 2 records (1 kept)
@@ -75,16 +83,31 @@ this script.
     ok   - root python_history wiped
     ok   - bob history untouched
     ok   - lastlog root zeroed, bob kept
+    ok   - known-hosts dry-run plans 1 of 3 entries
+    ok   - known_hosts 10.10.1.5 entry gone
+    ok   - known_hosts other.example kept
+    ok   - known_hosts comment kept
+    ok   - known_hosts hashed entry kept for another host
+    ok   - known_hosts mode preserved
+    ok   - hashed known_hosts entry removed by exact host
+    ok   - known_hosts one entry left
     ok   - second clean finds nothing
     ok   - truncate keeps empty file
     ok   - auth.log emptied with --all
     ok   - audit.log emptied with --all
+    ok   - extra-log glob expanded
+    ok   - extra log root line removed
+    ok   - extra log bob line kept
+    ok   - extra log healthcheck kept
+    ok   - extra log mode preserved
     ok   - tmp koth_dump removed
     ok   - tmp payload removed
     ok   - tmp keepme preserved
     ok   - old temp removed by age
     ok   - fresh file kept by age
+    ok   - --tmp honours --passes
     ok   - paths dir needs --recursive
+    ok   - paths error exits 1
     ok   - paths dir removed recursively
     ok   - journal files gone
     ok   - journal reported 2 files
@@ -98,53 +121,22 @@ this script.
     ok   - stomp -r sets dir mtime
     ok   - stomp --mtime-only sets mtime ~2h ago
     ok   - stomp --mtime-only leaves atime alone
+    ok   - stomp --jitter stays within +/-30s
     ok   - verbose survey exits 0
     ok   - unknown command exits nonzero
+    ok   - clean -h exits 0
     ok   - --version prints
     
-    PASS=48 FAIL=0
+    PASS=66 FAIL=0
 
-## 4. Cross-compilation
+## 4. Static binaries
 
-    $ make static
-    dist/efface-linux-amd64   2498712 bytes   ELF 64-bit LSB executable, statically linked
-    dist/efface-linux-arm64   2556056 bytes
-    $ ./dist/efface-linux-amd64 --version
-    efface 0.1.0
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o dist/efface-linux-amd64 .
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o dist/efface-linux-arm64 .
+    -rwxr-xr-x 1 root   root   2584728 Dec 24 13:42 efface-linux-amd64
+    -rwxr-xr-x 1 root   root   2556056 Dec 24 13:43 efface-linux-arm64
 
-## 5. Live read-only smoke test
+## 5. Version
 
-`survey` against the real root of the test host (no writes):
-
-    $ ./efface survey
-
-    target user=root  users: root(uid=0)
-
-    logins
-      /var/log/wtmp         40 records     28 match  15.0 KiB  last: 2026-12-16 06:17:24 root     179.108.55.227  pts/0
-      /var/log/btmp          0 records      0 match  0 B
-      lastlog
-        root         uid=0     2026-12-16 06:17:24  pts/0      179.108.55.227
-
-    history
-      /root/.bash_history                            275 lines  6.7 KiB  [root]
-      /root/.python_history                            1 lines  7 B  [root]
-
-    logs
-      (none)
-
-    known_hosts
-      /root/.ssh/known_hosts                       6 entries  6 match
-
-    journal
-      /var/log/journal               8 files  96.0 MiB
-
-    tmp
-      /tmp           428 files  57.2 MiB  owned-by-target 426 (57.2 MiB)
-      /var/tmp         4 files  6.6 MiB  owned-by-target 4 (6.6 MiB)
-
-    atime  root mount options: rw,relatime,discard,errors=remount-ro
-
-The counts above are the host's real wtmp, real lastlog slots and real
-journal files, which confirms the utmpx/lastlog codec against glibc 2.41 and
-that the selector matched the 28 root records from the operator's own sessions.
+    $ ./efface --version
+    efface 0.2.0

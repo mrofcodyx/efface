@@ -39,8 +39,10 @@ func secureRemove(path string, passes int) (int64, error) {
 		return 0, err
 	}
 	buf := make([]byte, 64*1024)
+	var werr error
 	for p := 0; p < passes; p++ {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			werr = err
 			break
 		}
 		remaining := size
@@ -54,17 +56,32 @@ func secureRemove(path string, passes int) (int64, error) {
 					buf[i] = byte(i*97 + p*31)
 				}
 			}
-			if _, werr := f.Write(buf[:chunk]); werr != nil {
+			if _, err := f.Write(buf[:chunk]); err != nil {
+				werr = err
 				break
 			}
 			remaining -= chunk
 		}
-		f.Sync()
+		if werr != nil {
+			break
+		}
+		_ = f.Sync()
 	}
-	f.Truncate(0)
-	f.Close()
+	if werr == nil {
+		if err := f.Truncate(0); err != nil {
+			werr = err
+		}
+	}
+	if err := f.Close(); err != nil && werr == nil {
+		werr = err
+	}
+	// A failed overwrite is still unlinked: reporting the error after removing
+	// keeps the caller honest without leaving the file behind.
 	if err := os.Remove(path); err != nil {
 		return size, err
+	}
+	if werr != nil {
+		return size, werr
 	}
 	return size, nil
 }

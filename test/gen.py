@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Build a fake filesystem tree full of forensic traces for integration tests."""
-import os, struct, sys, time
+import os, struct, sys, time, hmac, hashlib, base64
 
 root = sys.argv[1]
 now = int(time.time())
+
+# OpenSSH hashed known_hosts entry: |1|base64(salt)|base64(hmac-sha1(salt, host))
+_H_SALT = b'0123456789abcdef'
+_H_MAC = hmac.new(_H_SALT, b'hashed.example', hashlib.sha1).digest()
+HASHED_OPS = (b'|1|' + base64.b64encode(_H_SALT) + b'|' + base64.b64encode(_H_MAC))
 
 def put(path, data, mode=0o644):
     p = os.path.join(root, path.lstrip('/'))
@@ -77,13 +82,24 @@ put('/var/log/audit/audit.log', (
     'type=USER_LOGIN msg=audit(1700000002.000:101): pid=1 uid=0 auid=1000 tty=ssh rport=2222 '
     'addr=10.10.2.9 acct="bob" exe="/usr/sbin/sshd"\n'
 ).encode())
+# non-default log reached through --extra-log with a glob
+put('/var/log/extra_svc.log', (
+    "Dec 19 10:00:01 box svc[9]: login ok for root from 10.10.1.5\n"
+    "Dec 19 10:00:02 box svc[9]: login ok for bob from 10.10.2.9\n"
+    "Dec 19 10:00:03 box svc[9]: healthcheck ok\n"
+).encode(), 0o600)
 
 put('/root/.bash_history', b"id\nuname -a\nnmap -sV 10.10.1.5\n")
 put('/root/.python_history', b"import os\n")
 put('/home/bob/.bash_history', b"ls -la\n")
 put('/home/alice/.zsh_history', b": 1700000000:0;whoami\n")
 
-put('/root/.ssh/known_hosts', b"10.10.1.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\nother.example ssh-ed25519 AAAA\n")
+put('/root/.ssh/known_hosts', (
+    b"# operator notes\n"
+    b"10.10.1.5 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n"
+    b"other.example ssh-ed25519 AAAA\n"
+    + HASHED_OPS + b" ssh-ed25519 AAAA\n"
+))
 put('/home/bob/.ssh/known_hosts', b"10.10.2.9 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA\n")
 
 put('/tmp/koth_dump.bin', b"A" * 2048)
