@@ -167,9 +167,3 @@ Declared, not hidden.
     clean.go       module orchestration
 
 * * *
-
-## VII. CREDITS
-
-The problem space is public: Aegrah/PANIX, d4rk007/RedGhost,
-PaulNorman01/Forensia (Windows side) and the Linux post-exploitation literature
-on utmp and lastlog formats informed what to cover. Original Go, licence MIT.
