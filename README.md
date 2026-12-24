@@ -27,14 +27,23 @@ survivor appears.
 
 * * *
 
-## II. BUILD
+## II. INSTALL
+
+One command, needs the Go toolchain (1.22+). Installs into `$(go env GOPATH)/bin`:
+
+    go install github.com/mrofcodyx/efface@latest
+
+`efface` lands there; add that directory to `PATH` if it is not already
+(usually `~/go/bin`). Pin a version with `@v0.2.0`.
+
+Or build from source:
 
     go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o efface .
 
     make build      # host platform
     make static     # dist/efface-linux-amd64 + -arm64, CGO off
 
-Go 1.22 or newer. No third-party modules.
+No third-party modules.
 
 * * *
 

@@ -27,14 +27,23 @@ não sobra `.old`.
 
 * * *
 
-## II. BUILD
+## II. INSTALL
+
+Um comando só, precisa do toolchain do Go (1.22+). Instala em `$(go env GOPATH)/bin`:
+
+    go install github.com/mrofcodyx/efface@latest
+
+O `efface` fica lá; adicione esse diretório ao `PATH` se ainda não estiver
+(normalmente `~/go/bin`). Para fixar uma versão use `@v0.2.0`.
+
+Ou compile da fonte:
 
     go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o efface .
 
     make build      # plataforma local
     make static     # dist/efface-linux-amd64 + -arm64, CGO off
 
-Go 1.22 ou mais novo. Nenhum módulo de terceiros.
+Nenhum módulo de terceiros.
 
 * * *
 
